@@ -21,7 +21,6 @@ classify_relay_error(raw) -> str
 """
 
 import base64
-import codecs
 import json
 import logging
 import re
@@ -328,7 +327,24 @@ def parse_relay_json(data: dict, max_body_bytes: int) -> bytes:
 
 
 def extract_apps_script_user_html(text: str) -> str | None:
-    """Extract embedded user HTML from an Apps Script HTML-page response."""
+    """Extract embedded user HTML from an Apps Script HTML-page response.
+
+    Apps Script wraps the user payload in JS source like::
+
+        goog.script.init("<JSON-string-encoded JSON document>", "", undefined)
+
+    The first argument is itself a JSON string literal whose decoded value
+    is *another* JSON document (the user payload). We use json.loads twice:
+    once to undo the JS-string escapes (\\\", \\\\, \\uXXXX, ...), once to
+    parse the inner payload.
+
+    DO NOT use ``codecs.decode(encoded, "unicode_escape")`` here. When given
+    a Python str input, that codec re-encodes via Latin-1 and then decodes,
+    which corrupts any non-Latin-1 character (Persian, Cyrillic, CJK, etc.)
+    into double-encoded mojibake. Real-world bug: a Persian quota error from
+    Apps Script ("بیش از حد مجاز...") rendered as "Ø¨Û\\x8cØ´..." in browsers
+    until this was fixed.
+    """
     marker = 'goog.script.init("'
     start = text.find(marker)
     if start == -1:
@@ -340,7 +356,10 @@ def extract_apps_script_user_html(text: str) -> str | None:
 
     encoded = text[start:end]
     try:
-        decoded = codecs.decode(encoded, "unicode_escape")
+        # Wrap with quotes so json.loads treats the slice as a JSON string
+        # literal — that correctly handles every JS string escape that
+        # Apps Script emits (\\", \\\\, \\n, \\t, \\uXXXX, ...).
+        decoded = json.loads('"' + encoded + '"')
         payload = json.loads(decoded)
     except Exception:
         return None

@@ -1,5 +1,7 @@
 """Unit tests for relay_response classification + parsing."""
 
+import json
+
 from relay.relay_response import (
     ERROR_KIND_ADMIN,
     ERROR_KIND_AUTH,
@@ -179,3 +181,32 @@ def test_parse_relay_json_normal():
 
 def test_extract_apps_script_user_html_absent():
     assert extract_apps_script_user_html("plain text") is None
+
+
+def test_extract_apps_script_user_html_preserves_persian():
+    """Regression: the previous codecs.decode('unicode_escape') path
+    re-encoded non-Latin-1 chars via Latin-1, producing the classic
+    "Ø¨Û\\x8cØ´..." double-encoded mojibake. Real fa-IR users hit this
+    every time their script returned a Persian quota error."""
+    persian = "بیش از حد مجاز"
+    # Build a payload that mirrors what Apps Script actually emits:
+    #   goog.script.init("<json-string-of-json>", "", undefined)
+    # The inner JSON document has userHtml containing the JSON envelope
+    # with the Persian error. We wrap once with json.dumps to get the
+    # JSON-string form (escapes \uXXXX where needed).
+    inner_json = json.dumps({"e": persian})
+    user_html_payload = json.dumps({"userHtml": inner_json})
+    # The first arg of goog.script.init is the JSON-stringified version
+    # of user_html_payload's serialized form.
+    js_arg = json.dumps(user_html_payload)
+    # Strip the surrounding quotes — what we slice out of the HTML is the
+    # *contents* of the JS string literal, not the literal itself.
+    encoded = js_arg[1:-1]
+    wrapper = f'<html>...goog.script.init("{encoded}", "", undefined);...</html>'
+
+    extracted = extract_apps_script_user_html(wrapper)
+    assert extracted is not None
+    # The extracted user HTML is the inner JSON envelope. Parse it and
+    # check that Persian survived the round-trip.
+    final = json.loads(extracted)
+    assert final["e"] == persian, f"got {final['e']!r}, expected {persian!r}"
