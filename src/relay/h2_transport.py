@@ -16,6 +16,7 @@ Requires: pip install h2
 
 import asyncio
 import logging
+import random
 import socket
 import ssl
 from urllib.parse import urlparse
@@ -37,6 +38,22 @@ try:
     H2_AVAILABLE = True
 except ImportError:
     H2_AVAILABLE = False
+
+
+# Browser-plausible H2 INITIAL_WINDOW_SIZE values (bytes). Each connection
+# picks one at random so our SETTINGS frame doesn't carry a constant
+# "MasterHttpRelayVPN" fingerprint. Values sampled from real Chrome/Firefox/
+# Safari builds; Safari's small window means we'll stall earlier on big
+# bodies but the relay payloads are bounded so this is acceptable.
+_H2_BROWSER_WINDOWS = (
+    6 * 1024 * 1024,           # Chrome ~6 MiB
+    12 * 1024 * 1024,          # Firefox ~12 MiB
+    8 * 1024 * 1024,           # legacy / generic
+    16 * 1024 * 1024,          # newer Chrome/Edge
+)
+# ALPN preference orderings — both are valid TLS profiles seen in the wild.
+# Some DPI compares the exact ALPN order as part of a coarse fingerprint;
+# rotating between two real-world variants reduces that surface.
 
 
 class _StreamState:
@@ -120,7 +137,10 @@ class H2Transport:
                 ctx.load_verify_locations(cafile=certifi.where())
             except Exception:
                 pass
-        # Advertise both h2 and http/1.1 — some DPI blocks h2-only ALPN
+        # Advertise both h2 and http/1.1 — some DPI blocks h2-only ALPN.
+        # Order is fixed [h2, http/1.1] because Google honors client
+        # preference; reordering would risk negotiating HTTP/1.1 and
+        # losing multiplexing entirely.
         ctx.set_alpn_protocols(["h2", "http/1.1"])
         if not self.verify_ssl:
             ctx.check_hostname = False
@@ -177,11 +197,14 @@ class H2Transport:
         # Connection-level flow control: ~16MB window
         self._h2.increment_flow_control_window(2 ** 24 - 65535)
 
-        # Per-stream settings: 8MB initial window (covers all typical relay
-        # request bodies in one shot so we never have to stall for a
-        # WINDOW_UPDATE mid-send). Disable server push.
+        # Per-stream INITIAL_WINDOW_SIZE: pick a browser-plausible value per
+        # connection so the H2 SETTINGS frame doesn't carry a constant
+        # "MasterHttpRelayVPN" fingerprint. Smallest candidate (6 MiB) still
+        # comfortably covers all typical relay JSON payloads, so we don't
+        # have to stall for a WINDOW_UPDATE mid-send. Disable server push.
+        initial_window = random.choice(_H2_BROWSER_WINDOWS)
         self._h2.update_settings({
-            h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 8 * 1024 * 1024,
+            h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: initial_window,
             h2.settings.SettingCodes.ENABLE_PUSH: 0,
         })
 

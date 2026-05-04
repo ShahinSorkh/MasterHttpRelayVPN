@@ -36,6 +36,83 @@ _PLACEHOLDER_AUTH_KEYS = {
 }
 
 
+def _apply_google_ip(config_path: str, new_ip: str, log) -> None:
+    """Persist the scanned fastest IP into config.json with a .bak backup.
+
+    The rewrite preserves the existing JSON layout (key order + indent) by
+    streaming through json.load → mutate → json.dump rather than text
+    substitution, which would break on quoted IPs that appear elsewhere in
+    the config (e.g. inside `hosts` mappings).
+    """
+    backup_path = config_path + ".bak"
+    try:
+        with open(config_path) as f:
+            data = json.load(f)
+    except Exception as exc:
+        log.error("Refusing to apply: cannot re-read %s (%s)", config_path, exc)
+        return
+
+    try:
+        with open(backup_path, "w") as f:
+            json.dump(data, f, indent="\t")
+            f.write("\n")
+    except OSError as exc:
+        log.error("Refusing to apply: cannot write %s (%s)", backup_path, exc)
+        return
+
+    data["google_ip"] = new_ip
+    try:
+        with open(config_path, "w") as f:
+            json.dump(data, f, indent="\t")
+            f.write("\n")
+    except OSError as exc:
+        log.error("Failed to write %s (%s); restoring backup", config_path, exc)
+        try:
+            os.replace(backup_path, config_path)
+        except OSError:
+            pass
+        return
+
+    if os.name == "posix":
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
+    log.info("Wrote google_ip=%s to %s (backup at %s)",
+             new_ip, config_path, backup_path)
+
+
+def _harden_config_permissions(config_path: str) -> None:
+    """Restrict config.json to user-only on POSIX after loading.
+
+    config.json contains the auth_key (shared with Code.gs) and script_id —
+    both are credentials. World-readable mode (0o644) on a multi-user host
+    or Termux group means any other local user can dump them. We chmod to
+    0o600 on every startup to self-heal and warn once if the prior mode was
+    wider so users notice the change happened.
+
+    No-op on Windows (os.chmod can't restrict permissions there) and silently
+    tolerates filesystems where chmod isn't supported (e.g., FAT/exFAT).
+    """
+    if os.name != "posix":
+        return
+    try:
+        st = os.stat(config_path)
+    except OSError:
+        return
+    current_mode = st.st_mode & 0o777
+    if current_mode != 0o600:
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            return
+        if current_mode & 0o077:
+            print(
+                f"[security] tightened {config_path} permissions "
+                f"{oct(current_mode)} → 0o600 (contains auth_key)"
+            )
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         prog="domainfront-tunnel",
@@ -99,6 +176,15 @@ def parse_args():
         action="store_true",
         help="Scan Google IPs to find the fastest reachable one and exit.",
     )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help=(
+            "With --scan: write the fastest IP to config.json (creates a "
+            ".bak first). Iranian users typically need this every few days "
+            "as the GFW rotates blocks."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -131,6 +217,7 @@ def main():
     try:
         with open(config_path) as f:
             config = json.load(f)
+        _harden_config_permissions(config_path)
     except FileNotFoundError:
         print(f"Config not found: {config_path}")
         # Offer the interactive wizard if it's available and we're on a TTY.
@@ -219,7 +306,15 @@ def main():
         front_domain = config.get("front_domain", "www.google.com")
         _log = logging.getLogger("Main")
         _log.info(f"Scanning Google IPs (fronting domain: {front_domain})")
-        ok = scan_sync(front_domain)
+        ok, fastest = scan_sync(front_domain)
+        if ok and args.apply and fastest:
+            current = config.get("google_ip")
+            if current == fastest:
+                _log.info("config.json already uses the fastest IP (%s)", fastest)
+            else:
+                _apply_google_ip(config_path, fastest, _log)
+        elif args.apply and not ok:
+            _log.error("Skipping --apply: no reachable IP to write")
         sys.exit(0 if ok else 1)
 
     configure_logging(config.get("log_level", "INFO"))

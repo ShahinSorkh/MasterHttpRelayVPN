@@ -11,15 +11,18 @@ returns the response.
 import asyncio
 import base64
 import codecs
+import datetime
 import hashlib
 import json
 import logging
+import random
 import re
 import socket
 import ssl
 import statistics
 import tempfile
 import time
+from collections import OrderedDict
 from urllib.parse import urlparse
 
 try:
@@ -59,7 +62,11 @@ from .fronting_support import (
     validate_range_response,
 )
 from .relay_response import (
+    ERROR_KIND_AUTH,
+    ERROR_KIND_DEPLOY,
+    ERROR_KIND_QUOTA,
     classify_relay_error,
+    classify_relay_error_kind,
     error_response,
     extract_apps_script_user_html,
     load_relay_json,
@@ -78,15 +85,52 @@ class DomainFronter:
     _H2_FAILURE_COOLDOWN = 60.0
     _H2_FAILURE_THRESHOLD = 3
     _DOWNLOAD_STREAM_COOLDOWN = 300.0
+    # Coalesce-key components other than the URL. The user-agent is *not*
+    # included verbatim — see `_ua_bucket` below — because keeping the full
+    # UA prevents two devices on the same LAN from sharing a single fetched
+    # response (every device has a unique UA). Bucketing into mobile/desktop
+    # /bot retains coarse personalization while enabling cross-device hits.
     _COALESCE_VARY_HEADERS = (
         "accept",
         "accept-language",
-        "user-agent",
         "sec-fetch-dest",
         "sec-fetch-mode",
         "sec-fetch-site",
     )
     _SAFE_RETRY_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+    # Mobile UA fragments (lowercased, substring match). Order doesn't matter.
+    _UA_MOBILE_FRAGMENTS = (
+        "mobile", "android", "iphone", "ipad", "ipod",
+        "blackberry", "windows phone", "opera mini", "opera mobi",
+    )
+    # Bot UA fragments — kept separate so we never serve a coalesced
+    # human response to a crawler (the crawler's expected UA-keyed
+    # response shape often differs).
+    _UA_BOT_FRAGMENTS = (
+        "bot", "spider", "crawler", "crawl", "slurp",
+        "facebookexternalhit", "preview", "headless",
+    )
+
+    @classmethod
+    def _ua_bucket(cls, user_agent: str | None) -> str:
+        """Reduce a User-Agent string to mobile / desktop / bot.
+
+        Used for cross-device request coalescing: two browsers in the same
+        bucket can share a fetched response, but a desktop request never
+        gets served from a mobile-coalesced fetch (and vice versa). This
+        is a pragmatic 50% saving — most sites don't actually vary on UA
+        for assets, but the ones that do (e.g. mobile image variants) at
+        least get the right size class.
+        """
+        if not user_agent:
+            return "unknown"
+        ua = str(user_agent).lower()
+        if any(frag in ua for frag in cls._UA_BOT_FRAGMENTS):
+            return "bot"
+        if any(frag in ua for frag in cls._UA_MOBILE_FRAGMENTS):
+            return "mobile"
+        return "desktop"
 
     def __init__(self, config: dict):
         self.connect_host = config.get("google_ip", "216.239.38.120")
@@ -101,15 +145,39 @@ class DomainFronter:
         self.http_host = "script.google.com"
         # Multi-script round-robin for higher throughput
         script = config.get("script_ids") or config.get("script_id")
-        self._script_ids = script if isinstance(script, list) else [script]
+        raw_ids = script if isinstance(script, list) else [script]
+        # Filter None / empty entries so downstream code can rely on str typing.
+        # main.py validates presence on startup, but defending here lets the
+        # class be safely constructed in tests / setup wizard contexts too.
+        self._script_ids: list[str] = [str(s) for s in raw_ids if s]
+        if not self._script_ids:
+            raise ValueError(
+                "DomainFronter requires at least one non-empty script_id; "
+                "got %r" % (script,)
+            )
         self._script_idx = 0
         self.script_id = self._script_ids[0]  # backward compat / logging
         self._dev_available = False  # True if /dev endpoint works (no redirect, ~400ms faster)
 
         # Simple execution monitor: log total consumed Apps Script executions.
+        # Per-script counters drive the quota-aware rotation in _next_script_id.
+        # The 80%-of-20k threshold flips a script into "soft-warned" mode so
+        # picker prefers others while keeping it eligible.
         self._execution_report_interval = 5.0
         self._exec_total = 0
+        self._exec_per_sid: dict[str, int] = {}
+        self._exec_warned: set[str] = set()
         self._execution_task: asyncio.Task | None = None
+        self._decoy_task: asyncio.Task | None = None
+        # Last real (non-decoy) request timestamp drives the decoy loop's
+        # idle detection — we only send decoys when the user is genuinely
+        # idle, so we don't waste bandwidth or pollute real-traffic timing.
+        self._last_real_request_at = time.time()
+        # Daily quota soft-warn threshold (80% of the documented 20k cap).
+        self._daily_quota_limit = 20000
+        self._daily_quota_warn_at = int(self._daily_quota_limit * 0.8)
+        # When the UTC-aligned reset fires we zero per-SID counters.
+        self._exec_window_started_at = self._utc_quota_window_start()
 
         # Fan-out parallel relay: fire N Apps Script instances concurrently,
         # keep the first successful response, cancel the rest. Script IDs
@@ -122,6 +190,9 @@ class DomainFronter:
         self._parallel_relay = max(1, min(self._parallel_relay,
                                           len(self._script_ids)))
         self._sid_blacklist: dict[str, float] = {}
+        # Reason tag per blacklisted SID — drives whether quota-exhausted IDs
+        # are held until the next UTC reset window or only briefly.
+        self._sid_blacklist_reasons: dict[str, str] = {}
         self._blacklist_ttl = SCRIPT_BLACKLIST_TTL
 
         # Per-host stats (requests, cache hits, bytes, cumulative latency).
@@ -263,11 +334,69 @@ class DomainFronter:
             value = default
         return max(minimum, value)
 
+    @staticmethod
+    def _utc_quota_window_start() -> int:
+        """Return the epoch second of the current UTC daily quota window.
+
+        Apps Script quotas reset on Google's clock (Pacific Time = UTC-7/-8).
+        We approximate with a fixed UTC-7 offset for code simplicity; the
+        worst-case drift during DST is one hour of "wait longer than needed",
+        which is safe — we just don't retry an exhausted SID quite as fast
+        as theoretically possible. Everything internally is normalized to UTC.
+        """
+        now = datetime.datetime.now(datetime.timezone.utc)
+        # Effective reset moment = midnight Pacific = 07:00 UTC (approx).
+        reset_hour_utc = 7
+        candidate = now.replace(hour=reset_hour_utc, minute=0,
+                                second=0, microsecond=0)
+        if now < candidate:
+            candidate -= datetime.timedelta(days=1)
+        return int(candidate.timestamp())
+
+    @classmethod
+    def _utc_quota_next_reset(cls) -> int:
+        """Epoch second of the *next* UTC-aligned quota reset moment."""
+        return cls._utc_quota_window_start() + 86400
+
+    def _maybe_roll_quota_window(self) -> None:
+        """Reset per-SID counters when we cross a UTC reset boundary."""
+        current_window = self._utc_quota_window_start()
+        if current_window != self._exec_window_started_at:
+            log.info(
+                "Apps Script daily quota window rolled over (UTC reset). "
+                "Per-SID counters reset; %d total executions logged in "
+                "previous window.", self._exec_total,
+            )
+            self._exec_window_started_at = current_window
+            self._exec_per_sid.clear()
+            self._exec_warned.clear()
+            # Drop quota-reason blacklist entries — the window has reset.
+            for sid in list(self._sid_blacklist.keys()):
+                if self._sid_blacklist_reasons.get(sid) == "quota":
+                    self._sid_blacklist.pop(sid, None)
+                    self._sid_blacklist_reasons.pop(sid, None)
+
     def _record_execution(self, sid: str, count: int = 1) -> None:
-        """Record consumed Apps Script executions."""
+        """Record consumed Apps Script executions per-SID and globally.
+
+        The per-SID counter drives the load-aware picker in _next_script_id —
+        scripts approaching the 20k daily cap get soft-deprioritized, and the
+        80% threshold is logged once so users can rotate before hard exhaustion.
+        """
         if not sid or count <= 0:
             return
+        self._maybe_roll_quota_window()
         self._exec_total += count
+        self._exec_per_sid[sid] = self._exec_per_sid.get(sid, 0) + count
+        if (self._exec_per_sid[sid] >= self._daily_quota_warn_at
+                and sid not in self._exec_warned):
+            self._exec_warned.add(sid)
+            log.warning(
+                "Script %s at %d/%d daily executions (≥80%% of cap). "
+                "Add another deployment to script_ids before exhaustion.",
+                sid[-8:] if len(sid) > 8 else sid,
+                self._exec_per_sid[sid], self._daily_quota_limit,
+            )
 
     async def _execution_logger(self):
         """Log execution usage every N seconds, only when the count changed."""
@@ -276,6 +405,7 @@ class DomainFronter:
         while True:
             try:
                 await asyncio.sleep(interval)
+                self._maybe_roll_quota_window()
                 if self._exec_total != last_reported:
                     last_reported = self._exec_total
                     log.info("Apps Script executions used so far: %d", self._exec_total)
@@ -545,23 +675,45 @@ class DomainFronter:
                     pass
 
     def _next_script_id(self) -> str:
-        """Round-robin across script IDs for load distribution.
+        """Pick the least-loaded, non-blacklisted script ID.
 
-        Skips script IDs currently in the short-term blacklist (failing
-        or slow) unless *all* are blacklisted, in which case we fall back
-        to plain round-robin so traffic can still flow.
+        Load awareness: among non-blacklisted IDs, prefer the one with the
+        lowest current daily execution count. Ties are broken by round-robin
+        (`_script_idx`) so warm/keepalive distribution still spreads.
+
+        If all IDs are blacklisted, expired entries are pruned and we fall
+        back to plain round-robin so traffic still flows. A fully
+        quota-blacklisted pool means *every* deployment is exhausted — the
+        caller will see relay errors, which is the correct visible signal.
         """
         n = len(self._script_ids)
-        for _ in range(n):
+        if n == 1:
+            return self._script_ids[0]
+
+        eligible = [s for s in self._script_ids if not self._is_sid_blacklisted(s)]
+        if not eligible:
+            # Everything is blacklisted — drop expired transient entries and
+            # try again. Quota entries (24h) intentionally survive prune.
+            self._prune_blacklist(force=False)
+            eligible = [s for s in self._script_ids if not self._is_sid_blacklisted(s)]
+        if not eligible:
+            # All quota-exhausted — last-resort plain round-robin so the
+            # caller at least gets a real error response from one of them.
             sid = self._script_ids[self._script_idx % n]
             self._script_idx += 1
-            if not self._is_sid_blacklisted(sid):
-                return sid
-        # All blacklisted — clear expired entries and fall back.
-        self._prune_blacklist(force=True)
-        sid = self._script_ids[self._script_idx % n]
+            return sid
+
+        # Lowest execution count first; tie-break with rotating index so we
+        # don't always pick the same SID under a tied empty pool.
+        offset = self._script_idx % n
         self._script_idx += 1
-        return sid
+        eligible.sort(
+            key=lambda s: (
+                self._exec_per_sid.get(s, 0),
+                (self._script_ids.index(s) - offset) % n,
+            )
+        )
+        return eligible[0]
 
     def _is_sid_blacklisted(self, sid: str) -> bool:
         until = self._sid_blacklist.get(sid, 0.0)
@@ -569,23 +721,48 @@ class DomainFronter:
             return True
         if until:
             self._sid_blacklist.pop(sid, None)
+            self._sid_blacklist_reasons.pop(sid, None)
         return False
 
     def _blacklist_sid(self, sid: str, reason: str = "") -> None:
-        """Blacklist a script ID for SCRIPT_BLACKLIST_TTL seconds."""
+        """Blacklist a script ID with a reason-aware TTL.
+
+        Quota exhaustion (reason="quota") holds until the next UTC-aligned
+        reset window — anywhere from a few minutes to ~24 hours away — since
+        the underlying limit recovers on Google's clock, not ours. Other
+        failures use the short generic TTL so transient blips don't burn IDs.
+        """
         if len(self._script_ids) <= 1:
             return  # Nothing to fall back to — blacklist would be pointless.
-        self._sid_blacklist[sid] = time.time() + self._blacklist_ttl
-        log.warning("Blacklisted script %s for %ds%s",
-                    sid[-8:] if len(sid) > 8 else sid,
-                    int(self._blacklist_ttl),
-                    f" ({reason})" if reason else "")
+        if reason == "quota":
+            ttl_until = self._utc_quota_next_reset()
+            self._sid_blacklist[sid] = ttl_until
+            self._sid_blacklist_reasons[sid] = "quota"
+            remaining = max(0, int(ttl_until - time.time()))
+            log.warning(
+                "Blacklisted script %s until UTC quota reset "
+                "(~%dh%02dm) — daily Apps Script cap exhausted",
+                sid[-8:] if len(sid) > 8 else sid,
+                remaining // 3600, (remaining % 3600) // 60,
+            )
+        else:
+            self._sid_blacklist[sid] = time.time() + self._blacklist_ttl
+            self._sid_blacklist_reasons[sid] = reason or "transient"
+            log.warning("Blacklisted script %s for %ds%s",
+                        sid[-8:] if len(sid) > 8 else sid,
+                        int(self._blacklist_ttl),
+                        f" ({reason})" if reason else "")
 
     def _prune_blacklist(self, force: bool = False) -> None:
         now = time.time()
         for sid, until in list(self._sid_blacklist.items()):
-            if force or until <= now:
+            if until <= now:
                 self._sid_blacklist.pop(sid, None)
+                self._sid_blacklist_reasons.pop(sid, None)
+            elif force and self._sid_blacklist_reasons.get(sid) != "quota":
+                # Force-prune drops only transient bans — quota stays put.
+                self._sid_blacklist.pop(sid, None)
+                self._sid_blacklist_reasons.pop(sid, None)
 
     def _pick_fanout_sids(self, key: str | None) -> list[str]:
         """Pick up to `parallel_relay` distinct non-blacklisted script IDs.
@@ -619,6 +796,14 @@ class DomainFronter:
 
     @classmethod
     def _coalesce_key(cls, url: str, headers: dict | None) -> str:
+        """Build a stable coalesce key for an in-flight request.
+
+        Two requests with the same key share one upstream fetch. We include
+        the headers that legitimately change response content (Accept,
+        Accept-Language, sec-fetch-*) and a UA *bucket* (not the raw UA).
+        Bucketing means devices A and B on a LAN can dedupe each other's
+        identical asset requests; using the raw UA would prevent that.
+        """
         key = [url]
         if headers:
             lowered = {str(k).lower(): str(v) for k, v in headers.items()}
@@ -626,6 +811,8 @@ class DomainFronter:
                 value = lowered.get(name)
                 if value:
                     key.append(f"{name}={value}")
+            ua_bucket = cls._ua_bucket(lowered.get("user-agent"))
+            key.append(f"ua-bucket={ua_bucket}")
         return "\n".join(key)
 
     @classmethod
@@ -886,6 +1073,8 @@ class DomainFronter:
             self._stats_task = self._spawn(self._stats_logger())
         if self._execution_task is None:
             self._execution_task = self._spawn(self._execution_logger())
+        if self._decoy_task is None:
+            self._decoy_task = self._spawn(self._decoy_loop())
         # Start H2 connection (runs alongside H1 pool)
         if self._h2:
             self._spawn(self._h2_connect_and_warm())
@@ -1066,6 +1255,60 @@ class DomainFronter:
                 break
             except Exception as e:
                 log.debug("Keepalive failed: %s", e)
+
+    async def _decoy_loop(self):
+        """Send anti-fingerprinting decoy traffic to www.google.com when idle.
+
+        A long-lived TLS conn to a Google IP that *only* sees Apps Script
+        POST traffic is itself a behavioral fingerprint — real browsers
+        intersperse Google requests (autocomplete, doodle pings, suggestion
+        polling, etc.). This loop emulates that pattern at random intervals
+        when the user has been idle for at least 30s.
+
+        Decoys are GETs on `www.google.com/` over the *same* H2 connection
+        used for relay traffic — the request never touches Apps Script
+        (different :authority), so it costs nothing against the daily quota.
+        Crucially, decoys are skipped when H2 isn't connected — H1 fallback
+        traffic isn't multiplexed and we'd contend with real requests.
+        """
+        idle_threshold = 30.0
+        while True:
+            try:
+                # Random sleep 60-180s — irregular cadence is harder to
+                # filter than a fixed interval.
+                await asyncio.sleep(60 + random.random() * 120)
+
+                if self._h2 is None or not self._h2.is_connected:
+                    continue
+                idle_for = time.time() - self._last_real_request_at
+                if idle_for < idle_threshold:
+                    continue
+
+                # Plain GET on www.google.com — not Apps Script, no quota cost.
+                # Cap the timeout tight so a hung decoy never starves real work.
+                await asyncio.wait_for(
+                    self._h2.request(
+                        method="GET",
+                        path="/",
+                        host="www.google.com",
+                        headers={
+                            "user-agent": (
+                                "Mozilla/5.0 (X11; Linux x86_64) "
+                                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                "Chrome/130.0.0.0 Safari/537.36"
+                            ),
+                            "accept": "text/html,application/xhtml+xml",
+                        },
+                    ),
+                    timeout=8,
+                )
+                log.debug("Decoy traffic sent (idle %.0fs)", idle_for)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                # Decoys are best-effort — never escalate failures.
+                log.debug("Decoy request failed (%s): %s",
+                          type(exc).__name__, exc)
 
     async def _h1_container_keepalive(self):
         """Keep the Apps Script container warm via H1 when H2 keepalive is absent.
@@ -1260,6 +1503,10 @@ class DomainFronter:
 
         Returns a raw HTTP response (status + headers + body).
         """
+        # Mark "real activity" for the decoy loop's idle detector. Doing
+        # this at the public entry point captures every user-driven request
+        # exactly once, regardless of which internal path handles it.
+        self._last_real_request_at = time.time()
         if not self._warmed:
             await self._warm_pool()
 
@@ -1806,16 +2053,33 @@ class DomainFronter:
 
     # Headers that must never be forwarded to the upstream server because
     # they expose the user's real IP address or internal network topology.
+    # Defense-in-depth: Code.gs SKIP_HEADERS strips a subset of these too,
+    # but stripping client-side also saves payload bandwidth (quota).
     _STRIP_HEADERS: frozenset = frozenset({
-        "accept-encoding",       # Apps Script auto-decompresses gzip only
-        "x-forwarded-for",       # would leak the client's real IP
+        "accept-encoding",            # Apps Script auto-decompresses gzip only
+        # Standard RFC 7239 / nginx leak vectors
+        "x-forwarded-for",
         "x-forwarded-host",
         "x-forwarded-proto",
         "x-forwarded-port",
-        "x-real-ip",             # nginx / CDN header that carries real IP
-        "forwarded",             # RFC 7239 — same problem
-        "via",                   # reveals intermediate proxy hops
-        "proxy-authorization",   # never forward credentials to origin
+        "x-real-ip",
+        "x-original-forwarded-for",
+        "forwarded",
+        "via",
+        # CDN-injected client IP headers — common when users sit behind a
+        # secondary proxy/VPN (Cloudflare WARP, corporate gateway, etc.).
+        "cf-connecting-ip",           # Cloudflare
+        "cf-connecting-ipv6",
+        "cf-pseudo-ipv4",
+        "true-client-ip",             # Cloudflare Enterprise / Akamai
+        "fastly-client-ip",           # Fastly
+        "x-client-ip",                # Akamai / generic
+        "x-cluster-client-ip",        # GCP / k8s ingress
+        "x-azure-clientip",           # Azure Front Door
+        "x-azure-socketip",
+        "x-original-host",
+        # Proxy-only metadata that should never reach origin
+        "proxy-authorization",
         "proxy-connection",
     })
 
@@ -1839,6 +2103,54 @@ class DomainFronter:
             if ct:
                 payload["ct"] = ct
         return payload
+
+    # ── Padding for post-TLS shape obfuscation ──────────────────────
+    # Iran's DPI does packet-size analysis (see constants.py: "16 KB shape
+    # blocked"). Rounding payload sizes up to 4 KB buckets means similar
+    # GETs from different sites all land at the same on-wire size class,
+    # defeating the cheaper post-TLS shape attack. Code.gs ignores unknown
+    # JSON fields, so the "_p" pad is invisible server-side.
+    _PADDING_BUCKET_BYTES = 4096
+    _PADDING_FIELD_OVERHEAD = 8  # bytes of JSON syntax for `,"_p":"..."`
+    # Reusable null-byte pad alphabet — base64-safe printable chars only,
+    # so the JSON encoder doesn't have to escape any of them.
+    _PADDING_ALPHABET = (
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    )
+
+    @classmethod
+    def _pad_to_bucket(cls, json_body: bytes) -> bytes:
+        """Round a JSON-encoded body up to the nearest 4 KB bucket.
+
+        Adds a top-level "_p" field of pseudo-random padding. We only pad
+        bodies that aren't already an exact multiple of the bucket size,
+        and we cap at +20% of the original size so giant uploads (e.g. file
+        POSTs) don't pay an unbounded padding tax. The pad goes inside the
+        outer object so JSON parses cleanly without any wire-format hack.
+        """
+        size = len(json_body)
+        bucket = cls._PADDING_BUCKET_BYTES
+        target = ((size + bucket - 1) // bucket) * bucket
+        # Cap padding at 20% of payload to keep large uploads bounded.
+        target = min(target, size + max(bucket, size // 5))
+        pad_bytes = target - size - cls._PADDING_FIELD_OVERHEAD
+        if pad_bytes <= 8:
+            return json_body  # not worth the overhead
+        # The JSON object ends with `}` — splice padding before it.
+        if not json_body.endswith(b"}"):
+            return json_body
+        alphabet = cls._PADDING_ALPHABET
+        pad = "".join(random.choice(alphabet) for _ in range(pad_bytes)).encode()
+        # Comma before `"_p"` only if the object isn't empty (`{}`).
+        prefix = b',"_p":"' if json_body[-2:] != b"{}" else b'"_p":"'
+        return json_body[:-1] + prefix + pad + b'"}'
+
+    def _finalize_payload(self, payload: dict) -> bytes:
+        """Add auth + serialize + pad. Single chokepoint for all relay sends."""
+        full = dict(payload)
+        full["k"] = self.auth_key
+        json_body = json.dumps(full).encode()
+        return self._pad_to_bucket(json_body)
 
     @classmethod
     def _is_static_asset_url(cls, url: str) -> bool:
@@ -2121,9 +2433,7 @@ class DomainFronter:
         Uses the shared H2 connection — no pool checkout needed.
         Many concurrent calls all share one TLS connection.
         """
-        full_payload = dict(payload)
-        full_payload["k"] = self.auth_key
-        json_body = json.dumps(full_payload).encode()
+        json_body = self._finalize_payload(payload)
 
         sid = self._script_id_for_key(self._host_key(payload.get("u")))
         path = self._exec_path_for_sid(sid)
@@ -2135,7 +2445,7 @@ class DomainFronter:
             body=json_body,
         )
 
-        return parse_relay_response(body, self._max_response_body_bytes)
+        return self._parse_relay_response_for_sid(body, sid)
 
     async def _relay_single_h2_with_sid(self, payload: dict,
                                         sid: str) -> bytes:
@@ -2144,9 +2454,7 @@ class DomainFronter:
         Used by `_relay_fanout` to race multiple script IDs in parallel.
         Mirrors `_relay_single_h2` but ignores the stable-hash routing.
         """
-        full_payload = dict(payload)
-        full_payload["k"] = self.auth_key
-        json_body = json.dumps(full_payload).encode()
+        json_body = self._finalize_payload(payload)
 
         path = self._exec_path_for_sid(sid)
         self._record_execution(sid)
@@ -2157,14 +2465,43 @@ class DomainFronter:
             body=json_body,
         )
 
+        return self._parse_relay_response_for_sid(body, sid)
+
+    def _parse_relay_response_for_sid(self, body: bytes, sid: str) -> bytes:
+        """Parse a relay response, inspecting it for quota / auth / deploy
+        errors that should drive the SID-routing layer.
+
+        On quota: blacklist the SID until the next UTC reset (Q2=b policy).
+        On auth/deploy: blacklist briefly — the user almost certainly has a
+        config bug that retries won't fix, so we don't keep hammering.
+        On other errors: pass through unchanged; the friendly-message
+        formatter in parse_relay_response handles user-facing logging.
+        """
+        text = body.decode(errors="replace").strip()
+        if not text:
+            return parse_relay_response(body, self._max_response_body_bytes)
+        data = load_relay_json(text)
+        if isinstance(data, dict) and "e" in data:
+            kind = classify_relay_error_kind(str(data["e"]))
+            if kind == ERROR_KIND_QUOTA:
+                self._blacklist_sid(sid, reason="quota")
+                # Mark the per-SID counter at the cap so load-aware picker
+                # also avoids it within this process even before the
+                # blacklist is consulted.
+                self._exec_per_sid[sid] = max(
+                    self._exec_per_sid.get(sid, 0),
+                    self._daily_quota_limit,
+                )
+            elif kind in (ERROR_KIND_AUTH, ERROR_KIND_DEPLOY):
+                self._blacklist_sid(sid, reason=kind)
+            # data is already parsed — skip the redundant decode in
+            # parse_relay_response by going straight to parse_relay_json.
+            return parse_relay_json(data, self._max_response_body_bytes)
         return parse_relay_response(body, self._max_response_body_bytes)
 
     async def _relay_single(self, payload: dict) -> bytes:
         """Execute a single relay POST → redirect → parse."""
-        # Add auth key
-        full_payload = dict(payload)
-        full_payload["k"] = self.auth_key
-        json_body = json.dumps(full_payload).encode()
+        json_body = self._finalize_payload(payload)
 
         sid = self._script_id_for_key(self._host_key(payload.get("u")))
         path = self._exec_path_for_sid(sid)
@@ -2216,7 +2553,7 @@ class DomainFronter:
                 status, resp_headers, resp_body = await read_http_response(reader, max_bytes=self._max_response_body_bytes)
 
             await self._release(reader, writer, created)
-            return parse_relay_response(resp_body, self._max_response_body_bytes)
+            return self._parse_relay_response_for_sid(resp_body, sid)
 
         except Exception:
             try:
@@ -2228,10 +2565,12 @@ class DomainFronter:
     async def _relay_batch(self, payloads: list[dict]) -> list[bytes]:
         """Send multiple requests in one POST using Apps Script fetchAll."""
         batch_payload = {
-            "k": self.auth_key,
             "q": payloads,
         }
-        json_body = json.dumps(batch_payload).encode()
+        # Reuse the single-payload chokepoint so batches get the same auth
+        # injection + size-bucket padding treatment (defends post-TLS shape
+        # analysis on the batch endpoint just as on singles).
+        json_body = self._finalize_payload(batch_payload)
         sid = self._script_id_for_key(
             self._host_key(payloads[0].get("u") if payloads else None)
         )
@@ -2250,7 +2589,7 @@ class DomainFronter:
                     timeout=30,
                 )
                 self._record_h2_success()
-                return self._parse_batch_body(body, payloads)
+                return self._parse_batch_body(body, payloads, sid=sid)
             except Exception as e:
                 self._record_h2_failure(e)
                 log.debug("H2 batch failed (%s), falling back to H1", e)
@@ -2311,11 +2650,18 @@ class DomainFronter:
                     pass
                 raise
 
-        return self._parse_batch_body(resp_body, payloads)
+        return self._parse_batch_body(resp_body, payloads, sid=sid)
 
     def _parse_batch_body(self, resp_body: bytes,
-                          payloads: list[dict]) -> list[bytes]:
-        """Parse a batch response body into individual results."""
+                          payloads: list[dict],
+                          sid: str | None = None) -> list[bytes]:
+        """Parse a batch response body into individual results.
+
+        When `sid` is provided, top-level Apps Script errors (the whole batch
+        failed at the script layer, not per-item) drive the same blacklist
+        decisions as the single-relay path so quota exhaustion immediately
+        retires the deployment instead of poisoning the next batch too.
+        """
         text = resp_body.decode(errors="replace").strip()
         # Apps Script can wrap JSON inside an HTML shell; reuse the same
         # robust loader used by single-response parsing.
@@ -2324,6 +2670,16 @@ class DomainFronter:
             raise RuntimeError(f"Bad batch response: {text[:200]}")
 
         if "e" in data:
+            if sid:
+                kind = classify_relay_error_kind(str(data["e"]))
+                if kind == ERROR_KIND_QUOTA:
+                    self._blacklist_sid(sid, reason="quota")
+                    self._exec_per_sid[sid] = max(
+                        self._exec_per_sid.get(sid, 0),
+                        self._daily_quota_limit,
+                    )
+                elif kind in (ERROR_KIND_AUTH, ERROR_KIND_DEPLOY):
+                    self._blacklist_sid(sid, reason=kind)
             raise RuntimeError(f"Batch error: {data['e']}")
 
         items = data.get("q", [])

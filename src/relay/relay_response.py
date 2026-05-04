@@ -30,6 +30,7 @@ log = logging.getLogger("Fronter")
 
 __all__ = [
     "classify_relay_error",
+    "classify_relay_error_kind",
     "error_response",
     "split_raw_response",
     "split_set_cookie",
@@ -37,6 +38,12 @@ __all__ = [
     "extract_apps_script_user_html",
     "load_relay_json",
     "parse_relay_response",
+    "ERROR_KIND_QUOTA",
+    "ERROR_KIND_AUTH",
+    "ERROR_KIND_DEPLOY",
+    "ERROR_KIND_TRANSIENT",
+    "ERROR_KIND_ADMIN",
+    "ERROR_KIND_UNKNOWN",
 ]
 
 
@@ -48,16 +55,20 @@ __all__ = [
 
 # "Service invoked too many times for one day: urlfetch."
 # "Bandwidth quota exceeded"
+# Patterns are matched against the lowercased Apps Script error string. We
+# avoid the bare token "urlfetch" because every UrlFetchApp.fetch error
+# message contains it (e.g. "UrlFetch calls are not permitted by your
+# admin" is an admin-policy error, not a quota one). Use the colon-
+# prefixed form ": urlfetch" which only appears at the end of the
+# documented daily-quota message.
 _QUOTA_PATTERNS = (
     "service invoked too many times",
     "invoked too many times",
     "bandwidth quota exceeded",
     "too much upload bandwidth",
     "too much traffic",
-    "urlfetch",   # appears at end of the daily-quota message in all locales
-    "quota",
-    "exceeded",
-    "daily",
+    ": urlfetch.",
+    ": urlfetch ",
     "rate limit",
 )
 
@@ -103,6 +114,40 @@ _ADMIN_PATTERNS = (
 
 
 # ── Error classifier ──────────────────────────────────────────────────────────
+
+# Stable category tags used by the relay router to decide retry / blacklist
+# behavior. The friendly-string `classify_relay_error` is for log lines;
+# `classify_relay_error_kind` is for routing decisions.
+ERROR_KIND_QUOTA     = "quota"
+ERROR_KIND_AUTH      = "auth"
+ERROR_KIND_DEPLOY    = "deploy"
+ERROR_KIND_TRANSIENT = "transient"
+ERROR_KIND_ADMIN     = "admin"
+ERROR_KIND_UNKNOWN   = "unknown"
+
+
+def classify_relay_error_kind(raw: str) -> str:
+    """Return a stable tag for an Apps Script error string.
+
+    Mirrors the friendly-message classifier but returns a short routable
+    label instead of human prose. Used by the relay layer to decide whether
+    to (a) blacklist a SID until the next quota window, (b) brief-blacklist
+    on transient errors, (c) abort retries on auth/deploy errors that won't
+    resolve themselves, etc.
+    """
+    lower = (raw or "").lower()
+    if any(p in lower for p in _QUOTA_PATTERNS):
+        return ERROR_KIND_QUOTA
+    if any(p in lower for p in _AUTH_PATTERNS):
+        return ERROR_KIND_AUTH
+    if any(p in lower for p in _DEPLOY_PATTERNS):
+        return ERROR_KIND_DEPLOY
+    if any(p in lower for p in _TRANSIENT_PATTERNS):
+        return ERROR_KIND_TRANSIENT
+    if any(p in lower for p in _ADMIN_PATTERNS):
+        return ERROR_KIND_ADMIN
+    return ERROR_KIND_UNKNOWN
+
 
 def classify_relay_error(raw: str) -> str:
     """Return a human-readable explanation for a known Apps Script error.

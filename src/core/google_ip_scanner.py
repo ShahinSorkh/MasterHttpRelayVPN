@@ -107,7 +107,7 @@ async def _probe_ip(
             return ProbeResult(ip=ip, error=f"probe failed: {type(e).__name__}")
 
 
-async def run(front_domain: str) -> bool:
+async def run(front_domain: str) -> tuple[bool, str | None]:
     """
     Scan all candidate Google IPs and display results.
 
@@ -115,7 +115,8 @@ async def run(front_domain: str) -> bool:
         front_domain: The SNI hostname to use (e.g. "www.google.com").
 
     Returns:
-        True if at least one IP is reachable, False otherwise.
+        (ok, fastest_ip): ok=True if at least one IP reachable; fastest_ip
+        is the IP with the lowest measured latency, or None if all failed.
     """
     timeout = GOOGLE_SCANNER_TIMEOUT
     concurrency = GOOGLE_SCANNER_CONCURRENCY
@@ -159,7 +160,7 @@ async def run(front_domain: str) -> bool:
     if ok_count == 0:
         print("No Google IPs reachable from this network.")
         print()
-        return False
+        return False, None
 
     # Show top 3 fastest
     fastest = [r for r in results if r.ok][:3]
@@ -171,10 +172,10 @@ async def run(front_domain: str) -> bool:
     print()
     print(f"Recommended: Set \"google_ip\": \"{fastest[0].ip}\" in config.json")
     print()
-    return True
+    return True, fastest[0].ip
 
 
-def scan_sync(front_domain: str) -> bool:
+def scan_sync(front_domain: str) -> tuple[bool, str | None]:
     """
     Wrapper to run async scanner from sync context (e.g. main.py).
 
@@ -182,13 +183,13 @@ def scan_sync(front_domain: str) -> bool:
         front_domain: The SNI hostname to use.
 
     Returns:
-        True if at least one IP is reachable, False otherwise.
+        (ok, fastest_ip): True iff at least one IP reachable, plus the IP.
     """
     try:
         return asyncio.run(run(front_domain))
     except KeyboardInterrupt:
         print("\nScan interrupted by user.")
-        return False
+        return False, None
     except Exception as e:
         log.error(f"Scan failed: {e}")
-        return False
+        return False, None

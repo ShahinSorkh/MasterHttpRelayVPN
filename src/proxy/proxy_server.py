@@ -7,12 +7,14 @@ as JSON to script.google.com fronted through www.google.com).
 """
 
 import asyncio
+import contextvars
 import logging
 import re
 import socket
 import ssl
 import time
 import ipaddress
+from collections import deque
 
 try:
     import certifi
@@ -53,6 +55,27 @@ from .proxy_support import (
 from relay.relay_response import split_raw_response
 
 log = logging.getLogger("Proxy")
+
+
+# Per-task source-IP context for LRS fairness. Set in `_on_client` /
+# `_on_socks_client` once the peer address is known, then read deep in the
+# relay path without changing every method signature in between. ContextVar
+# inherits across `await` boundaries automatically.
+_source_ip_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "df_source_ip", default=None,
+)
+
+
+def _extract_ip_from_peername(addr) -> str | None:
+    """Best-effort extraction of an IP string from `writer.peername`.
+
+    asyncio returns a `(host, port)` tuple for IPv4 and `(host, port, fl, sc)`
+    for IPv6. UNIX-socket peers return a path string — those have no IP and
+    we treat them as "no fairness needed" (loopback-equivalent).
+    """
+    if isinstance(addr, tuple) and len(addr) >= 1:
+        return str(addr[0])
+    return None
 
 
 class ProxyServer:
@@ -107,6 +130,18 @@ class ProxyServer:
         )
         self._warmup_before_listen = True
         self._warmup_timeout = 20.0
+
+        # ── LRS fairness state (Tier 2) ──────────────────────────────
+        # Tracks recent request timestamps per source IP. Used to detect
+        # multi-user LAN sharing (≥2 active source IPs in the window) and
+        # to compute a small fairness delay for monopolizing IPs.
+        # Disabled in single-user mode — no overhead for typical usage.
+        self._lrs_window_sec = 60.0
+        self._lrs_max_delay_ms = 200
+        self._lrs_request_counts: dict[str, deque] = {}
+        # When True, fairness math runs; flipped on once we observe ≥2
+        # distinct source IPs within the window. Reset by the pruner.
+        self._lrs_active = False
         self._download_extensions, self._download_any_extension = (
             self._normalize_download_extensions(
                 config.get(
@@ -312,6 +347,9 @@ class ProxyServer:
 
     async def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         addr = writer.get_extra_info("peername")
+        # Stamp the source IP into task-local context so the relay path can
+        # apply LRS fairness without threading the IP through every method.
+        _source_ip_ctx.set(_extract_ip_from_peername(addr))
         task = self._track_current_task()
         try:
             first_line = await asyncio.wait_for(reader.readline(), timeout=30)
@@ -368,6 +406,7 @@ class ProxyServer:
     async def _on_socks_client(self, reader: asyncio.StreamReader,
                                writer: asyncio.StreamWriter):
         addr = writer.get_extra_info("peername")
+        _source_ip_ctx.set(_extract_ip_from_peername(addr))
         task = self._track_current_task()
         try:
             result = await negotiate_socks5(reader, writer)
@@ -969,7 +1008,10 @@ class ProxyServer:
                 else:
                     url = f"http://{host}:{port}{path}"
 
-                log.info("MITM → %s %s", method, url)
+                # Demoted to DEBUG: this fires per-sub-resource (50-200×/page)
+                # and saturates synchronous file I/O on Termux/low-end hardware
+                # under load. Set log_level=DEBUG to see per-request traffic.
+                log.debug("MITM → %s %s", method, url)
 
                 # ── CORS: extract relevant request headers ─────────────
                 origin = header_value(headers, "origin")
@@ -1057,6 +1099,166 @@ class ProxyServer:
     # ── CORS helpers ──────────────────────────────────────────────
     # cors_preflight_response() and inject_cors_headers() live in proxy_support.
 
+    async def _handle_status_endpoint(self, path: str, writer) -> None:
+        """Serve a small JSON / HTML status page from the proxy itself.
+
+        Routes:
+          /_proxy/status        — HTML dashboard (browser-friendly)
+          /_proxy/status.json   — machine-readable JSON of the same data
+
+        We deliberately keep this minimal — the goal is operational
+        visibility into quota consumption + blacklist state, *not* a
+        full admin UI. Anything more elaborate belongs in a separate tool.
+        """
+        import json as _json
+        snap = self.fronter.stats_snapshot()
+        # Augment with proxy-layer state too — the fronter doesn't know
+        # about cache hits or LRS fairness.
+        snap["cache"] = {
+            "hits": self._cache.hits,
+            "misses": self._cache.misses,
+        }
+        snap["lrs_active"] = self._lrs_active
+        snap["lrs_source_ips"] = len(self._lrs_request_counts)
+        # Per-SID quota snapshot (computed inside the fronter; safe to read).
+        snap["exec_total"] = self.fronter._exec_total
+        snap["exec_per_sid"] = dict(self.fronter._exec_per_sid)
+        snap["daily_quota_limit"] = self.fronter._daily_quota_limit
+
+        if path.endswith(".json"):
+            body = _json.dumps(snap, indent=2).encode()
+            ctype = "application/json"
+        else:
+            body = self._render_status_html(snap).encode()
+            ctype = "text/html; charset=utf-8"
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: " + ctype.encode() + b"\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+            b"Cache-Control: no-store\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + body
+        )
+        await writer.drain()
+
+    @staticmethod
+    def _render_status_html(snap: dict) -> str:
+        """Minimal HTML view of the status snapshot — no JS, no styling."""
+        rows = []
+        for sid, count in sorted(snap.get("exec_per_sid", {}).items(),
+                                  key=lambda kv: -kv[1]):
+            rows.append(
+                f"<tr><td><code>…{sid[-8:]}</code></td><td>{count}</td></tr>"
+            )
+        bl_rows = []
+        for entry in snap.get("blacklisted_scripts", []):
+            bl_rows.append(
+                f"<tr><td><code>{entry['sid']}</code></td>"
+                f"<td>{entry['expires_in_s']}s</td></tr>"
+            )
+        sites = []
+        for row in snap.get("per_site", [])[:10]:
+            sites.append(
+                f"<tr><td>{row['host']}</td><td>{row['requests']}</td>"
+                f"<td>{row['errors']}</td><td>{row['bytes'] // 1024} KB</td>"
+                f"<td>{row['avg_ms']:.0f}</td></tr>"
+            )
+        return (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<title>MasterHttpRelay — status</title>"
+            "<style>body{font-family:monospace;max-width:900px;"
+            "margin:2em auto;padding:0 1em}"
+            "table{border-collapse:collapse;margin:1em 0;width:100%}"
+            "th,td{border:1px solid #ccc;padding:.3em .6em;text-align:left}"
+            "h2{margin-top:1.5em}</style></head><body>"
+            f"<h1>MasterHttpRelay status</h1>"
+            f"<p>Total executions used: <b>{snap.get('exec_total', 0)}</b> "
+            f"of <b>{snap.get('daily_quota_limit', '?')}</b>/script/day</p>"
+            f"<p>LRS fairness: <b>{snap.get('lrs_active', False)}</b> "
+            f"({snap.get('lrs_source_ips', 0)} active source IPs)</p>"
+            f"<p>Cache hits: <b>{snap.get('cache', {}).get('hits', 0)}</b> | "
+            f"misses: <b>{snap.get('cache', {}).get('misses', 0)}</b></p>"
+            "<h2>Per-script execution count</h2><table>"
+            "<tr><th>SID</th><th>count</th></tr>"
+            + "".join(rows) +
+            "</table>"
+            "<h2>Blacklisted deployments</h2><table>"
+            "<tr><th>SID</th><th>expires in</th></tr>"
+            + ("".join(bl_rows) or "<tr><td colspan=2>none</td></tr>") +
+            "</table>"
+            "<h2>Top sites by bytes</h2><table>"
+            "<tr><th>host</th><th>req</th><th>err</th>"
+            "<th>bytes</th><th>avg ms</th></tr>"
+            + "".join(sites) +
+            "</table>"
+            f"<p><a href='/_proxy/status.json'>JSON</a></p>"
+            "</body></html>"
+        )
+
+    def _apply_lrs_fairness(self) -> float:
+        """Compute a fairness sleep duration for the current source IP.
+
+        LRS algorithm:
+          1. Track the recent timestamps per source IP in a sliding 60s window.
+          2. If <2 distinct active IPs, return 0 (single-user fast path).
+          3. Otherwise, slow down monopolizing IPs proportionally to how much
+             they exceed the fair share, up to `_lrs_max_delay_ms`.
+
+        This is invoked once per relay() call. It returns the delay in
+        seconds; the caller awaits asyncio.sleep on it. Sleeping is fine
+        from the proxy's POV because each request runs in its own task —
+        delaying one IP's task doesn't block others.
+        """
+        ip = _source_ip_ctx.get()
+        if not ip:
+            return 0.0
+
+        now = time.monotonic()
+        window = self._lrs_window_sec
+        cutoff = now - window
+
+        # Append current request and prune old timestamps for this IP
+        bucket = self._lrs_request_counts.get(ip)
+        if bucket is None:
+            bucket = deque()
+            self._lrs_request_counts[ip] = bucket
+        bucket.append(now)
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+
+        # Garbage-collect entirely-quiet IPs occasionally, so the dict doesn't
+        # grow unbounded across days of operation. Cheap pass — only when the
+        # current IP's bucket is fresh (i.e. once per request flurry).
+        if len(bucket) == 1:
+            for other_ip in list(self._lrs_request_counts.keys()):
+                other = self._lrs_request_counts[other_ip]
+                while other and other[0] < cutoff:
+                    other.popleft()
+                if not other:
+                    del self._lrs_request_counts[other_ip]
+
+        active = len(self._lrs_request_counts)
+        if active < 2:
+            self._lrs_active = False
+            return 0.0
+        if not self._lrs_active:
+            self._lrs_active = True
+            log.info("LRS fairness engaged (%d distinct source IPs in %.0fs)",
+                     active, window)
+
+        # Per-IP request count vs the fair-share average. Anything above
+        # 1.5× fair share gets a proportional delay.
+        my_count = len(bucket)
+        total = sum(len(b) for b in self._lrs_request_counts.values())
+        fair = total / active
+        if my_count <= fair * 1.5:
+            return 0.0
+        # Linearly scale: at 2× fair share → max delay; at 1.5× → 0.
+        excess_ratio = (my_count - fair * 1.5) / (fair * 0.5 + 1e-9)
+        excess_ratio = min(1.0, max(0.0, excess_ratio))
+        return (self._lrs_max_delay_ms / 1000.0) * excess_ratio
+
     async def _relay_smart(self, method, url, headers, body):
         """Choose optimal relay strategy based on request type.
 
@@ -1067,6 +1269,10 @@ class ProxyServer:
           206 — breaking fetch()/XHR on sites like x.com or Cloudflare
           challenge pages.
         """
+        # LRS fairness gate — no-op in single-user mode.
+        delay = self._apply_lrs_fairness()
+        if delay > 0:
+            await asyncio.sleep(delay)
         if method == "GET" and not body:
             # Respect client's own Range header verbatim.
             if headers:
@@ -1154,6 +1360,20 @@ class ProxyServer:
         parts = first_line.strip().split(" ", 2)
         method = parts[0] if parts else "GET"
         url = parts[1] if len(parts) > 1 else "/"
+
+        # Local introspection endpoint — handled before relay so the request
+        # never costs Apps Script quota. Use absolute paths only (path-only
+        # GETs come through here when a browser is *configured* to use this
+        # as a proxy and visits http://localhost:port/_proxy/status). The
+        # absolute-URL form is for users who navigate directly via a normal
+        # browser and the URL also begins with the scheme.
+        path_for_check = url
+        if "://" in url:
+            from urllib.parse import urlparse as _urlparse
+            path_for_check = _urlparse(url).path or "/"
+        if path_for_check.startswith("/_proxy/"):
+            await self._handle_status_endpoint(path_for_check, writer)
+            return
 
         headers = {}
         for raw_line in header_block.split(b"\r\n")[1:]:

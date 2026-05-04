@@ -19,21 +19,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v3
 
-      - name: Install dependencies
+      - name: Setup Python
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Create venv and install deps
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          uv venv --python ${{ matrix.python-version }}
+          uv pip install -r requirements.txt pynose
 
       - name: Compile smoke
         run: |
-          python - <<'PY'
+          uv run python - <<'PY'
           import compileall
-          import pathlib
 
           files = ["main.py", "setup.py"]
           for f in files:
@@ -49,5 +49,8 @@ jobs:
 
       - name: CLI smoke
         run: |
-          python main.py --help
-          python main.py --version
+          uv run python main.py --help
+          uv run python main.py --version
+
+      - name: Unit tests (pynose)
+        run: uv run pynose tests/ -v

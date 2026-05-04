@@ -16,6 +16,7 @@ import os
 import re
 import ssl
 import tempfile
+from collections import OrderedDict
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -45,10 +46,18 @@ def _safe_domain_filename(domain: str) -> str:
 
 
 class MITMCertManager:
+    # Modern web pages reference 50–200 third-party hosts; a long-running
+    # daemon would otherwise grow the cache linearly forever. 256 is large
+    # enough that a single page load fits without eviction churn, while
+    # capping memory so the proxy remains daemon-safe over weeks of uptime.
+    # Generating a leaf cert is ~10–50 ms on a modern CPU; rare evictions
+    # cost a one-off regeneration.
+    _CTX_CACHE_MAX = 256
+
     def __init__(self):
         self._ca_key = None
         self._ca_cert = None
-        self._ctx_cache: dict[str, ssl.SSLContext] = {}
+        self._ctx_cache: "OrderedDict[str, ssl.SSLContext]" = OrderedDict()
         self._cert_dir = tempfile.mkdtemp(prefix="domainfront_certs_")
         self._ensure_ca()
 
@@ -125,25 +134,37 @@ class MITMCertManager:
         log.warning(">>> Install this file in your browser's Trusted Root CAs! <<<")
 
     def get_server_context(self, domain: str) -> ssl.SSLContext:
-        if domain not in self._ctx_cache:
-            key_pem, cert_pem = self._generate_domain_cert(domain)
+        cached = self._ctx_cache.get(domain)
+        if cached is not None:
+            # LRU bookkeeping: refresh recency on hit.
+            self._ctx_cache.move_to_end(domain)
+            return cached
 
-            safe = _safe_domain_filename(domain)
-            cert_file = os.path.join(self._cert_dir, f"{safe}.crt")
-            key_file = os.path.join(self._cert_dir, f"{safe}.key")
+        key_pem, cert_pem = self._generate_domain_cert(domain)
 
-            ca_pem = self._ca_cert.public_bytes(serialization.Encoding.PEM)
-            with open(cert_file, "wb") as f:
-                f.write(cert_pem + ca_pem)
-            with open(key_file, "wb") as f:
-                f.write(key_pem)
+        safe = _safe_domain_filename(domain)
+        cert_file = os.path.join(self._cert_dir, f"{safe}.crt")
+        key_file = os.path.join(self._cert_dir, f"{safe}.key")
 
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.set_alpn_protocols(["http/1.1"])
-            ctx.load_cert_chain(cert_file, key_file)
-            self._ctx_cache[domain] = ctx
+        ca_pem = self._ca_cert.public_bytes(serialization.Encoding.PEM)
+        with open(cert_file, "wb") as f:
+            f.write(cert_pem + ca_pem)
+        with open(key_file, "wb") as f:
+            f.write(key_pem)
 
-        return self._ctx_cache[domain]
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.set_alpn_protocols(["http/1.1"])
+        ctx.load_cert_chain(cert_file, key_file)
+        self._ctx_cache[domain] = ctx
+        # Evict the least-recently-used entry once we exceed the cap. A re-
+        # request for an evicted host pays the RSA keygen cost again (~10-50ms
+        # on a modern CPU), which is acceptable given the LRU pattern: the
+        # currently-in-use page's hosts stay hot.
+        while len(self._ctx_cache) > self._CTX_CACHE_MAX:
+            evicted, _ = self._ctx_cache.popitem(last=False)
+            log.debug("MITM cert cache evicted %s (LRU, cap=%d)",
+                      evicted, self._CTX_CACHE_MAX)
+        return ctx
 
     def _generate_domain_cert(self, domain: str):
         key = rsa.generate_private_key(
