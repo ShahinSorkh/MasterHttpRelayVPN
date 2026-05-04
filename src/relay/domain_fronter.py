@@ -15,6 +15,7 @@ import datetime
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import socket
@@ -179,6 +180,23 @@ class DomainFronter:
         # When the UTC-aligned reset fires we zero per-SID counters.
         self._exec_window_started_at = self._utc_quota_window_start()
 
+        # ── State persistence (Tier 5) ───────────────────────────────
+        # Path resolution: explicit "state_path" config wins; otherwise
+        # default to <config_dir>/relay_state.json — same dir as config.json
+        # so users see one cohesive set of files for this proxy.
+        configured_state = config.get("state_path")
+        if configured_state:
+            self._state_path = str(configured_state)
+        else:
+            cfg_dir = os.path.dirname(os.path.abspath(
+                config.get("_config_path") or "config.json"
+            ))
+            self._state_path = os.path.join(cfg_dir, "relay_state.json")
+        self._state_lock = asyncio.Lock()
+        self._state_persist_task: asyncio.Task | None = None
+        self._state_persist_interval = 30.0
+        self._state_dirty = False
+
         # Fan-out parallel relay: fire N Apps Script instances concurrently,
         # keep the first successful response, cancel the rest. Script IDs
         # that fail or time out get blacklisted for SCRIPT_BLACKLIST_TTL so
@@ -194,6 +212,11 @@ class DomainFronter:
         # are held until the next UTC reset window or only briefly.
         self._sid_blacklist_reasons: dict[str, str] = {}
         self._blacklist_ttl = SCRIPT_BLACKLIST_TTL
+
+        # Load persisted state now — must happen after _exec_per_sid AND
+        # _sid_blacklist are initialized, but before any relay() call uses
+        # them. The persist loop itself starts later in _warm_pool.
+        self._load_state()
 
         # Per-host stats (requests, cache hits, bytes, cumulative latency).
         self._per_site: dict[str, HostStat] = {}
@@ -334,6 +357,162 @@ class DomainFronter:
             value = default
         return max(minimum, value)
 
+    # ── State persistence ────────────────────────────────────────────
+    # On-disk format version. Bump when the JSON schema changes
+    # incompatibly so older daemons don't try to consume newer state files.
+    _STATE_SCHEMA_VERSION = 1
+
+    def _load_state(self) -> None:
+        """Restore exec counters + blacklist from disk, if a fresh file exists.
+
+        Stale data — i.e. data whose `window_started_at` doesn't match the
+        current UTC quota window — is silently discarded. Otherwise a daemon
+        restarted Tuesday morning would reapply Monday's exhausted blacklist
+        and refuse to use scripts that have already reset on Google's clock.
+
+        Corrupt / unreadable state is also ignored (logged at WARNING). We
+        prefer "lost the persisted counters" to "refused to start" because
+        the worst case is one day's worth of imperfect quota awareness, not
+        the user being locked out of their own proxy.
+        """
+        try:
+            with open(self._state_path) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("Could not read relay state at %s (%s) — starting fresh",
+                        self._state_path, exc)
+            return
+
+        if not isinstance(data, dict):
+            log.warning("Relay state at %s is malformed — starting fresh",
+                        self._state_path)
+            return
+
+        version = data.get("version")
+        if version != self._STATE_SCHEMA_VERSION:
+            log.info(
+                "Relay state at %s has version=%r, expected %d — discarding "
+                "(harmless: counters reset for the current window only)",
+                self._state_path, version, self._STATE_SCHEMA_VERSION,
+            )
+            return
+
+        saved_window = int(data.get("window_started_at", 0))
+        current_window = self._utc_quota_window_start()
+        if saved_window != current_window:
+            log.info(
+                "Relay state is from a previous UTC quota window "
+                "(saved=%d, current=%d) — discarding stale counters",
+                saved_window, current_window,
+            )
+            return
+
+        self._exec_total = int(data.get("exec_total", 0))
+        self._exec_per_sid = {
+            str(k): int(v)
+            for k, v in (data.get("exec_per_sid") or {}).items()
+            if isinstance(v, (int, float))
+        }
+        self._exec_warned = set(data.get("exec_warned") or [])
+        # Restore blacklist — drop entries whose `until` timestamp is already
+        # in the past, so we don't carry expired bans forward unnecessarily.
+        now = time.time()
+        for sid, until in (data.get("sid_blacklist") or {}).items():
+            try:
+                until_ts = float(until)
+            except (TypeError, ValueError):
+                continue
+            if until_ts > now:
+                self._sid_blacklist[str(sid)] = until_ts
+        for sid, reason in (data.get("sid_blacklist_reasons") or {}).items():
+            if str(sid) in self._sid_blacklist:
+                self._sid_blacklist_reasons[str(sid)] = str(reason)
+
+        log.info(
+            "Restored relay state: %d total exec, %d SIDs tracked, %d blacklisted",
+            self._exec_total, len(self._exec_per_sid), len(self._sid_blacklist),
+        )
+
+    def _serialize_state(self) -> dict:
+        """Build the JSON-friendly snapshot written to disk."""
+        return {
+            "version": self._STATE_SCHEMA_VERSION,
+            "window_started_at": self._exec_window_started_at,
+            "exec_total": self._exec_total,
+            "exec_per_sid": dict(self._exec_per_sid),
+            "exec_warned": sorted(self._exec_warned),
+            "sid_blacklist": {k: v for k, v in self._sid_blacklist.items()},
+            "sid_blacklist_reasons": dict(self._sid_blacklist_reasons),
+            "saved_at": int(time.time()),
+        }
+
+    def _save_state_sync(self) -> None:
+        """Atomic write: serialize → tmp file → rename. Same dir as target so
+        the rename stays on the same filesystem (rename is atomic only when
+        both sides live on the same device)."""
+        try:
+            payload = json.dumps(self._serialize_state(), indent=2).encode()
+        except Exception as exc:
+            log.warning("Could not serialize relay state: %s", exc)
+            return
+        target_dir = os.path.dirname(os.path.abspath(self._state_path)) or "."
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".relay_state.", suffix=".json.tmp", dir=target_dir,
+            )
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(payload)
+                os.replace(tmp_path, self._state_path)
+                if os.name == "posix":
+                    try:
+                        os.chmod(self._state_path, 0o600)
+                    except OSError:
+                        pass
+            except Exception:
+                # Best-effort cleanup of the tmp file if rename failed.
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            log.warning("Could not persist relay state to %s (%s)",
+                        self._state_path, exc)
+
+    async def _save_state(self) -> None:
+        """Async-safe wrapper. Flushes state to disk under _state_lock so the
+        periodic flush + shutdown flush can never race each other."""
+        async with self._state_lock:
+            # Run the blocking write off the event loop. The state is small
+            # (<10 KB) so the I/O is microsecond-scale, but we still avoid
+            # blocking other tasks if the disk is on a slow medium.
+            await asyncio.get_running_loop().run_in_executor(
+                None, self._save_state_sync,
+            )
+            self._state_dirty = False
+
+    async def _state_persist_loop(self) -> None:
+        """Background task: periodically flush state when something changed.
+
+        Skips the write when nothing has changed since the last flush so an
+        idle proxy doesn't burn disk writes every 30s. The dirty flag is set
+        from `_record_execution` and `_blacklist_sid` (the only mutators that
+        meaningfully change persisted state).
+        """
+        while True:
+            try:
+                await asyncio.sleep(self._state_persist_interval)
+                if self._state_dirty:
+                    await self._save_state()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.debug("State persist loop error: %s", exc)
+
     @staticmethod
     def _utc_quota_window_start() -> int:
         """Return the epoch second of the current UTC daily quota window.
@@ -388,6 +567,7 @@ class DomainFronter:
         self._maybe_roll_quota_window()
         self._exec_total += count
         self._exec_per_sid[sid] = self._exec_per_sid.get(sid, 0) + count
+        self._state_dirty = True
         if (self._exec_per_sid[sid] >= self._daily_quota_warn_at
                 and sid not in self._exec_warned):
             self._exec_warned.add(sid)
@@ -752,6 +932,11 @@ class DomainFronter:
                         sid[-8:] if len(sid) > 8 else sid,
                         int(self._blacklist_ttl),
                         f" ({reason})" if reason else "")
+        # Quota bans must survive a restart — mark dirty so the persist
+        # loop flushes promptly. Transient bans usually expire before the
+        # next 30s flush so persisting them is a nice-to-have but not
+        # load-bearing for correctness.
+        self._state_dirty = True
 
     def _prune_blacklist(self, force: bool = False) -> None:
         now = time.time()
@@ -1075,6 +1260,8 @@ class DomainFronter:
             self._execution_task = self._spawn(self._execution_logger())
         if self._decoy_task is None:
             self._decoy_task = self._spawn(self._decoy_loop())
+        if self._state_persist_task is None:
+            self._state_persist_task = self._spawn(self._state_persist_loop())
         # Start H2 connection (runs alongside H1 pool)
         if self._h2:
             self._spawn(self._h2_connect_and_warm())
@@ -1109,6 +1296,16 @@ class DomainFronter:
 
     async def close(self):
         """Cancel background tasks and close all pooled / H2 connections."""
+        # Final state flush BEFORE cancelling bg tasks — the persist loop is
+        # in `_bg_tasks` and we don't want it cancelled mid-write. Doing the
+        # flush here also captures any exec increments from in-flight relays
+        # that finished after the last periodic flush.
+        if self._state_dirty:
+            try:
+                await self._save_state()
+            except Exception as exc:
+                log.debug("Final state flush: %s", exc)
+
         tasks = list(self._bg_tasks)
         for task in tasks:
             task.cancel()
@@ -1121,6 +1318,8 @@ class DomainFronter:
         self._stats_task = None
         self._execution_task = None
         self._keepalive_task = None
+        self._decoy_task = None
+        self._state_persist_task = None
 
         await self._flush_pool()
 

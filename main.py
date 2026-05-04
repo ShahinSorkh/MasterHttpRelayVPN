@@ -218,6 +218,11 @@ def main():
         with open(config_path) as f:
             config = json.load(f)
         _harden_config_permissions(config_path)
+        # Hand the resolved config path to downstream components so they can
+        # locate sibling files (e.g. relay_state.json) in the same directory.
+        # Underscore prefix marks it as an internal-only key, not a documented
+        # config option users would set themselves.
+        config["_config_path"] = os.path.abspath(config_path)
     except FileNotFoundError:
         print(f"Config not found: {config_path}")
         # Offer the interactive wizard if it's available and we're on a TTY.
