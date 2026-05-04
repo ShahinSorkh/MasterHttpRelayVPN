@@ -118,6 +118,92 @@ def test_utc_quota_window_24h_apart():
     assert next_ - start == 86400
 
 
+# ── server-side kind preference ────────────────────────────────────────
+
+def _make_minimal_fronter(tmp_state_path: str):
+    """Construct a fronter with a per-test state file so tests don't share
+    blacklist state via the default config-relative location."""
+    return DomainFronter({
+        "auth_key": "test-not-real-secret-12345",
+        "script_id": ["SID-A", "SID-B"],
+        "google_ip": "127.0.0.1",
+        "front_domain": "www.google.com",
+        "verify_ssl": False,
+        "state_path": tmp_state_path,
+    })
+
+
+def test_server_kind_quota_drives_blacklist():
+    """When Code.gs emits {"e": "...", "kind": "quota"}, the client should
+    use the server's classification directly without re-running its own
+    text matcher. This is the whole point of moving classification to the
+    server — locale-independent, deterministic."""
+    import json as _json
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        df = _make_minimal_fronter(path)
+        # Minimal Apps Script error envelope with server-tagged kind.
+        envelope = _json.dumps({"e": "some text in any language", "kind": "quota"}).encode()
+        df._parse_relay_response_for_sid(envelope, "SID-A")
+        assert df._is_sid_blacklisted("SID-A"), \
+            "server-emitted kind=quota must blacklist the SID"
+        assert df._sid_blacklist_reasons.get("SID-A") == "quota"
+
+
+def test_server_kind_unknown_falls_back_to_text_classifier():
+    """If the server says kind=unknown but the text contains a known
+    Persian quota marker, the client's text classifier should still
+    catch it — server hint is a preference, not a hard veto."""
+    import json as _json
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        df = _make_minimal_fronter(path)
+        envelope = _json.dumps({
+            "e": "بیش از حد مجاز: طول نشانی urlfetch",
+            "kind": "unknown",
+        }).encode()
+        df._parse_relay_response_for_sid(envelope, "SID-A")
+        # Text classifier catches the Persian quota even though server said unknown.
+        assert df._is_sid_blacklisted("SID-A")
+
+
+def test_no_kind_field_uses_text_classifier():
+    """Old Code.gs versions don't emit kind. Client must keep working."""
+    import json as _json
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        df = _make_minimal_fronter(path)
+        envelope = _json.dumps({
+            "e": "Service invoked too many times for one day: urlfetch.",
+        }).encode()
+        df._parse_relay_response_for_sid(envelope, "SID-A")
+        assert df._is_sid_blacklisted("SID-A")
+
+
+def test_server_kind_garbage_ignored_falls_back():
+    """A nonsense kind value (typo, attacker-injected, version skew) must
+    not crash the client and must fall through to the text classifier."""
+    import json as _json
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        df = _make_minimal_fronter(path)
+        envelope = _json.dumps({
+            "e": "Service invoked too many times for one day: urlfetch.",
+            "kind": "evil-not-a-kind",
+        }).encode()
+        df._parse_relay_response_for_sid(envelope, "SID-A")
+        # Falls back to text → catches quota → blacklists.
+        assert df._is_sid_blacklisted("SID-A")
+
+
 # ── _STRIP_HEADERS ─────────────────────────────────────────────────────
 
 def test_strip_headers_includes_cdn_leak_headers():

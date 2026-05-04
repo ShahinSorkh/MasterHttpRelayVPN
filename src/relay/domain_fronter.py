@@ -2684,7 +2684,17 @@ class DomainFronter:
             return parse_relay_response(body, self._max_response_body_bytes)
         data = load_relay_json(text)
         if isinstance(data, dict) and "e" in data:
-            kind = classify_relay_error_kind(str(data["e"]))
+            # Newer Code.gs versions tag errors with `kind` server-side, so
+            # the client doesn't need to match locale-specific text patterns.
+            # Old deployments that don't emit `kind` fall back to the text
+            # classifier — graceful migration without breaking either side.
+            server_kind = str(data.get("kind") or "")
+            valid_kinds = (ERROR_KIND_QUOTA, ERROR_KIND_AUTH, ERROR_KIND_DEPLOY,
+                           ERROR_KIND_UNKNOWN)
+            if server_kind in valid_kinds and server_kind != ERROR_KIND_UNKNOWN:
+                kind = server_kind
+            else:
+                kind = classify_relay_error_kind(str(data["e"]))
             if kind == ERROR_KIND_QUOTA:
                 self._mark_sid_quota(sid)
             elif kind in (ERROR_KIND_AUTH, ERROR_KIND_DEPLOY):
