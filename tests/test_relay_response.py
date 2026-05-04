@@ -9,10 +9,12 @@ from relay.relay_response import (
     ERROR_KIND_QUOTA,
     ERROR_KIND_TRANSIENT,
     ERROR_KIND_UNKNOWN,
+    classify_html_error_kind,
     classify_relay_error,
     classify_relay_error_kind,
     error_response,
     extract_apps_script_user_html,
+    friendly_message_for_kind,
     load_relay_json,
     parse_relay_json,
     split_set_cookie,
@@ -67,6 +69,86 @@ def test_classify_quota_html_with_persian_in_html():
         "</body></html>"
     )
     assert classify_relay_error_kind(html) == ERROR_KIND_QUOTA
+
+
+# ── classify_html_error_kind (narrow patterns) ─────────────────────────
+
+def test_html_classifier_quota_english():
+    html = (
+        "<!doctype html><html><body>"
+        "<h1>Quota exhausted for 'urlfetch'</h1></body></html>"
+    )
+    assert classify_html_error_kind(html) == ERROR_KIND_QUOTA
+
+
+def test_html_classifier_quota_persian():
+    html = "<html><body><p>بیش از حد مجاز</p></body></html>"
+    assert classify_html_error_kind(html) == ERROR_KIND_QUOTA
+
+
+def test_html_classifier_doesnt_false_match_on_nav_chrome():
+    """REGRESSION: the previous version reused the JSON-envelope
+    classifier on raw HTML, so the bare token "deployment" — which
+    appears in any Apps Script developer-console nav link — would
+    misclassify a quota error page as DEPLOY. Verify a Google product
+    page chrome that mentions deployment in a nav link does NOT get
+    classified as DEPLOY when there's no real deploy error text."""
+    html = (
+        "<!doctype html><html><head>"
+        "<meta name='chromevox' content-script='no'>"
+        "<link rel='stylesheet' href='https://fonts.googleapis.com/icon?family=Material+Icons'>"
+        "</head><body>"
+        "<nav><a href='/deployments'>Deployments</a></nav>"
+        "<script>const config = {scriptId: 'abc'};</script>"
+        "</body></html>"
+    )
+    assert classify_html_error_kind(html) == ERROR_KIND_UNKNOWN
+
+
+def test_html_classifier_auth():
+    html = "<html><body>You need to authorize this script first.</body></html>"
+    assert classify_html_error_kind(html) == ERROR_KIND_AUTH
+
+
+def test_html_classifier_real_deploy_still_caught():
+    """The narrow patterns still catch the real Apps Script deploy
+    error string when it actually appears as content."""
+    html = (
+        "<html><body><p>Error code Not_Found — missing library version "
+        "or a deployment version.</p></body></html>"
+    )
+    assert classify_html_error_kind(html) == ERROR_KIND_DEPLOY
+
+
+# ── friendly_message_for_kind ──────────────────────────────────────────
+
+def test_friendly_for_kind_quota():
+    msg = friendly_message_for_kind(ERROR_KIND_QUOTA)
+    assert "quota" in msg.lower()
+    assert "Relay error from Apps Script: quota" not in msg, \
+        "regression: must not pass the bare kind tag through the classifier"
+
+
+def test_friendly_for_kind_deploy_regression():
+    """REGRESSION: previously the call site used
+    classify_relay_error("deploy"), and the friendly classifier's
+    fallback emitted the literal string "Relay error from Apps Script:
+    deploy" because no pattern matches the bare kind tag. Verify the
+    new helper produces an actually-useful message."""
+    msg = friendly_message_for_kind(ERROR_KIND_DEPLOY)
+    assert msg != "Relay error from Apps Script: deploy"
+    assert "deployment" in msg.lower() or "not_found" in msg.lower()
+
+
+def test_friendly_for_kind_auth():
+    msg = friendly_message_for_kind(ERROR_KIND_AUTH)
+    assert "auth" in msg.lower() or "permission" in msg.lower()
+
+
+def test_friendly_for_kind_unknown_passes_through():
+    msg = friendly_message_for_kind("totally-unknown-kind")
+    # Don't crash; produce *some* description so the user sees something.
+    assert "totally-unknown-kind" in msg
 
 
 def test_classify_auth():

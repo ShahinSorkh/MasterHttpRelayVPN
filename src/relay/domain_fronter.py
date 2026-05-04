@@ -66,10 +66,13 @@ from .relay_response import (
     ERROR_KIND_AUTH,
     ERROR_KIND_DEPLOY,
     ERROR_KIND_QUOTA,
+    ERROR_KIND_UNKNOWN,
+    classify_html_error_kind,
     classify_relay_error,
     classify_relay_error_kind,
     error_response,
     extract_apps_script_user_html,
+    friendly_message_for_kind,
     load_relay_json,
     parse_relay_json,
     parse_relay_response,
@@ -2693,25 +2696,19 @@ class DomainFronter:
             # Apps Script returned non-JSON HTML. This happens when the
             # platform itself rejects the request (account-level quota,
             # auth lapse, deployment archived) — Code.gs never runs, so
-            # there's no `{"e": "..."}` envelope to inspect. Run the
-            # classifier on the raw HTML so we still drive the routing
-            # layer correctly + render a friendly message instead of
-            # showing the user a truncated HTML dump.
-            kind = classify_relay_error_kind(text)
+            # there's no `{"e": "..."}` envelope to inspect. Use the
+            # dedicated HTML classifier (narrow markers only — bare
+            # tokens like "deployment" appear all over Google product
+            # page chrome and would false-match the JSON-envelope set).
+            kind = classify_html_error_kind(text)
             if kind == ERROR_KIND_QUOTA:
                 self._mark_sid_quota(sid)
-                return error_response(
-                    502,
-                    classify_relay_error(
-                        "Service invoked too many times for one day: urlfetch."
-                    ),
-                )
+                return error_response(502, friendly_message_for_kind(kind))
             if kind in (ERROR_KIND_AUTH, ERROR_KIND_DEPLOY):
                 self._blacklist_sid(sid, reason=kind)
-                return error_response(502, classify_relay_error(kind))
-            # Unknown HTML payload — at least give the user a hint that
-            # the upstream isn't speaking our protocol, instead of just
-            # the raw "No JSON: <!doctype html>..." dump.
+                return error_response(502, friendly_message_for_kind(kind))
+            # Unknown HTML payload — give the user an actionable hint
+            # instead of dumping a chunk of HTML chrome.
             return error_response(
                 502,
                 "Apps Script returned a non-JSON HTML page (likely an "

@@ -30,6 +30,8 @@ log = logging.getLogger("Fronter")
 __all__ = [
     "classify_relay_error",
     "classify_relay_error_kind",
+    "classify_html_error_kind",
+    "friendly_message_for_kind",
     "error_response",
     "split_raw_response",
     "split_set_cookie",
@@ -138,6 +140,96 @@ ERROR_KIND_DEPLOY    = "deploy"
 ERROR_KIND_TRANSIENT = "transient"
 ERROR_KIND_ADMIN     = "admin"
 ERROR_KIND_UNKNOWN   = "unknown"
+
+
+# Stricter HTML-only patterns. A Google product page is ~50 KB of mostly
+# nav chrome, links, fonts, accessibility metadata — most of the text is
+# unrelated to any error. The JSON-envelope patterns above include loose
+# substrings (`deployment`, `script id`, `no script`) that work fine in
+# 50-character `{"e": "..."}` strings but false-match constantly in HTML.
+# These are the long, distinctive phrases that only appear when the page
+# is genuinely an Apps Script / platform error page.
+_HTML_QUOTA_PATTERNS = (
+    "service invoked too many times",
+    "bandwidth quota exceeded",
+    "quota exhausted",
+    "quota for 'urlfetch'",
+    "daily limit exceeded",
+    "rate limit",
+    # Persian — matches the localized platform error page.
+    "بیش از حد",
+    "دفعات زیاد",
+    "سرویس در طول یک روز",
+)
+_HTML_AUTH_PATTERNS = (
+    "authorization is required",
+    "you need to authorize",
+    "access denied",
+    "permission denied",
+    "needs your permission",
+)
+_HTML_DEPLOY_PATTERNS = (
+    "error code not_found",
+    "deployment not found",
+    "deployment archived",
+    "no deployment with",
+    "missing library version",
+)
+
+
+def classify_html_error_kind(html: str) -> str:
+    """Identify the error category from a raw Google/Apps-Script HTML page.
+
+    Used when ``load_relay_json`` returns None — i.e. the response wasn't
+    our JSON envelope but a platform error page. The patterns are stricter
+    than ``classify_relay_error_kind`` because random product-page chrome
+    contains short tokens like "deployment" that would false-match against
+    the loose JSON-envelope patterns.
+
+    Returns one of the ERROR_KIND_* constants. UNKNOWN means "this is HTML
+    but we don't recognize a specific error pattern in it" — caller should
+    surface a generic non-JSON-response error rather than guessing.
+    """
+    lower = (html or "").lower()
+    if any(p in lower for p in _HTML_QUOTA_PATTERNS):
+        return ERROR_KIND_QUOTA
+    if any(p in lower for p in _HTML_AUTH_PATTERNS):
+        return ERROR_KIND_AUTH
+    if any(p in lower for p in _HTML_DEPLOY_PATTERNS):
+        return ERROR_KIND_DEPLOY
+    return ERROR_KIND_UNKNOWN
+
+
+# Canonical example error strings per kind, fed to classify_relay_error()
+# so the user sees the same friendly text regardless of whether the kind
+# was detected from a JSON envelope or a raw HTML platform error page.
+# Mapping a kind tag straight to friendly text *via the classifier* keeps
+# the two paths consistent and lets the friendly text evolve in one place.
+_KIND_CANONICAL_MESSAGES = {
+    ERROR_KIND_QUOTA:     "Service invoked too many times for one day: urlfetch.",
+    ERROR_KIND_AUTH:      "Authorization is required to perform that action.",
+    ERROR_KIND_DEPLOY:    "Error code Not_Found",
+    ERROR_KIND_TRANSIENT: "Server not available.",
+    ERROR_KIND_ADMIN:     "UrlFetch calls are not permitted by your admin.",
+}
+
+
+def friendly_message_for_kind(kind: str) -> str:
+    """Map a kind tag (e.g. ``"quota"``) to the same friendly message
+    ``classify_relay_error`` would produce for that category.
+
+    Use this when the routing layer has already classified an error
+    (perhaps from a non-JSON HTML body) and just needs the matching
+    user-facing text. Passing the bare kind tag to
+    ``classify_relay_error`` directly produced bugs like
+    "Relay error from Apps Script: deploy" because the classifier saw
+    no patterns matching the tag word and fell through to its
+    pass-through fallback.
+    """
+    canonical = _KIND_CANONICAL_MESSAGES.get(kind)
+    if canonical is None:
+        return f"Relay error from Apps Script: {kind}"
+    return classify_relay_error(canonical)
 
 
 def classify_relay_error_kind(raw: str) -> str:
