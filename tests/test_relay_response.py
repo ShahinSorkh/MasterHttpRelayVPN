@@ -28,11 +28,19 @@ def test_classify_quota_bandwidth():
     assert classify_relay_error_kind("Bandwidth quota exceeded") == ERROR_KIND_QUOTA
 
 
-def test_classify_quota_persian_localized():
-    # Real Apps Script returns localized error text in some accounts.
-    # The matcher is lowercased substring on English keywords; localized
-    # text shouldn't accidentally classify as quota when it doesn't include
-    # any of the English markers.
+def test_classify_quota_persian_full():
+    # Real Apps Script error from a fa-IR locale account hitting the daily cap.
+    msg = "بیش از حد مجاز: طول نشانی urlfetch"
+    assert classify_relay_error_kind(msg) == ERROR_KIND_QUOTA
+
+
+def test_classify_quota_persian_alternate_form():
+    msg = "از سرویس در طول یک روز بیش از حد مجاز استفاده شده است"
+    assert classify_relay_error_kind(msg) == ERROR_KIND_QUOTA
+
+
+def test_classify_persian_unrelated_word_not_quota():
+    # A bare Persian word that isn't in a quota phrase shouldn't false-match.
     assert classify_relay_error_kind("سرویس") != ERROR_KIND_QUOTA
 
 
@@ -79,9 +87,36 @@ def test_friendly_quota_mentions_recovery():
 def test_error_response_structure():
     raw = error_response(503, "Backend down")
     assert raw.startswith(b"HTTP/1.1 503 Error\r\n")
-    assert b"Content-Type: text/html" in raw
+    assert b"Content-Type: text/html; charset=utf-8" in raw
     assert b"503" in raw
     assert b"Backend down" in raw
+
+
+def test_error_response_utf8_persian_content_length():
+    """Regression: a Persian quota message used to send a Content-Length
+    that was the *char count* of the body, not the byte count, causing
+    truncation + browser falling back to Latin-1 → mojibake."""
+    persian_message = "بیش از حد مجاز: طول نشانی urlfetch"
+    raw = error_response(502, persian_message)
+    # Split off the body and verify Content-Length matches its byte length.
+    head, _, body = raw.partition(b"\r\n\r\n")
+    headers = head.decode("ascii")
+    cl_line = [l for l in headers.split("\r\n") if l.lower().startswith("content-length:")]
+    assert cl_line, f"no Content-Length: {headers}"
+    declared = int(cl_line[0].split(":", 1)[1].strip())
+    assert declared == len(body), \
+        f"Content-Length {declared} != actual body bytes {len(body)}"
+    # And the body itself decodes back to UTF-8 cleanly with the Persian text intact.
+    text = body.decode("utf-8")
+    assert persian_message in text
+
+
+def test_error_response_meta_charset_belt_and_braces():
+    """Some browsers ignore the Content-Type charset; the meta tag is the
+    fallback that ensures the body is rendered correctly anyway."""
+    raw = error_response(502, "test")
+    body = raw.split(b"\r\n\r\n", 1)[1]
+    assert b"<meta charset='utf-8'>" in body
 
 
 # ── split_set_cookie ─────────────────────────────────────────────────────

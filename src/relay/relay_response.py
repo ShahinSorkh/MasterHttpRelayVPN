@@ -55,12 +55,15 @@ __all__ = [
 
 # "Service invoked too many times for one day: urlfetch."
 # "Bandwidth quota exceeded"
+# Persian (when the owning Google account locale is fa-IR):
+#   "بیش از حد مجاز: طول نشانی urlfetch"
+#   "از سرویس در طول یک روز بیش از حد مجاز استفاده شده است"
 # Patterns are matched against the lowercased Apps Script error string. We
 # avoid the bare token "urlfetch" because every UrlFetchApp.fetch error
 # message contains it (e.g. "UrlFetch calls are not permitted by your
 # admin" is an admin-policy error, not a quota one). Use the colon-
 # prefixed form ": urlfetch" which only appears at the end of the
-# documented daily-quota message.
+# documented daily-quota message in every locale Google ships.
 _QUOTA_PATTERNS = (
     "service invoked too many times",
     "invoked too many times",
@@ -70,6 +73,11 @@ _QUOTA_PATTERNS = (
     ": urlfetch.",
     ": urlfetch ",
     "rate limit",
+    # Persian (Iranian users are the primary audience for this tool, so
+    # localized quota messages are the common case, not the edge case).
+    "بیش از حد",       # "more than allowed"
+    "دفعات زیاد",      # "many times"
+    "سرویس در طول یک روز",  # "service in one day"
 )
 
 # "Authorization is required to perform that action."
@@ -210,15 +218,31 @@ def classify_relay_error(raw: str) -> str:
 # ── Low-level HTTP helpers ────────────────────────────────────────────────────
 
 def error_response(status: int, message: str) -> bytes:
-    """Build a minimal HTML error response."""
-    body = f"<html><body><h1>{status}</h1><p>{message}</p></body></html>"
-    return (
+    """Build a minimal HTML error response.
+
+    UTF-8 correctness: when ``message`` contains non-ASCII text (e.g. a
+    Persian quota error from Apps Script), the encoded body is longer than
+    the Python string. We compute Content-Length from the encoded *bytes*,
+    not ``len(body)``, and we declare ``charset=utf-8`` so the browser
+    decodes correctly instead of falling back to Latin-1 → mojibake.
+    The HTML <meta> tag is a belt-and-braces backup for the rare browser
+    that ignores Content-Type charset.
+    """
+    body_str = (
+        "<!DOCTYPE html><html><head>"
+        "<meta charset='utf-8'>"
+        f"<title>{status}</title></head><body>"
+        f"<h1>{status}</h1><p>{message}</p>"
+        "</body></html>"
+    )
+    body_bytes = body_str.encode("utf-8")
+    head = (
         f"HTTP/1.1 {status} Error\r\n"
-        f"Content-Type: text/html\r\n"
-        f"Content-Length: {len(body)}\r\n"
+        f"Content-Type: text/html; charset=utf-8\r\n"
+        f"Content-Length: {len(body_bytes)}\r\n"
         f"\r\n"
-        f"{body}"
-    ).encode()
+    ).encode("ascii")
+    return head + body_bytes
 
 
 def split_raw_response(raw: bytes):
