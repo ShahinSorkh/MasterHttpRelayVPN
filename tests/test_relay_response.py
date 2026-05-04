@@ -46,6 +46,29 @@ def test_classify_persian_unrelated_word_not_quota():
     assert classify_relay_error_kind("سرویس") != ERROR_KIND_QUOTA
 
 
+def test_classify_quota_html_platform_message():
+    """Google's platform-level error page (returned when account quota
+    is hit, not just URLFetch quota) is raw HTML, not the JSON envelope.
+    The classifier must catch its quota markers when run on the body."""
+    html = (
+        "<!doctype html><html><head><title>Error</title></head>"
+        "<body><h1>Quota exhausted for 'urlfetch'</h1>"
+        "<p>You have exceeded the daily quota for this service.</p>"
+        "</body></html>"
+    )
+    assert classify_relay_error_kind(html) == ERROR_KIND_QUOTA
+
+
+def test_classify_quota_html_with_persian_in_html():
+    """Same idea but the platform error page is localized."""
+    html = (
+        "<!doctype html><html><body>"
+        "<p>بیش از حد مجاز: استفاده از سرویس در طول یک روز</p>"
+        "</body></html>"
+    )
+    assert classify_relay_error_kind(html) == ERROR_KIND_QUOTA
+
+
 def test_classify_auth():
     assert classify_relay_error_kind("Authorization is required to perform that action.") \
         == ERROR_KIND_AUTH

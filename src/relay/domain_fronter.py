@@ -2683,20 +2683,56 @@ class DomainFronter:
         if isinstance(data, dict) and "e" in data:
             kind = classify_relay_error_kind(str(data["e"]))
             if kind == ERROR_KIND_QUOTA:
-                self._blacklist_sid(sid, reason="quota")
-                # Mark the per-SID counter at the cap so load-aware picker
-                # also avoids it within this process even before the
-                # blacklist is consulted.
-                self._exec_per_sid[sid] = max(
-                    self._exec_per_sid.get(sid, 0),
-                    self._daily_quota_limit,
-                )
+                self._mark_sid_quota(sid)
             elif kind in (ERROR_KIND_AUTH, ERROR_KIND_DEPLOY):
                 self._blacklist_sid(sid, reason=kind)
             # data is already parsed — skip the redundant decode in
             # parse_relay_response by going straight to parse_relay_json.
             return parse_relay_json(data, self._max_response_body_bytes)
+        if data is None:
+            # Apps Script returned non-JSON HTML. This happens when the
+            # platform itself rejects the request (account-level quota,
+            # auth lapse, deployment archived) — Code.gs never runs, so
+            # there's no `{"e": "..."}` envelope to inspect. Run the
+            # classifier on the raw HTML so we still drive the routing
+            # layer correctly + render a friendly message instead of
+            # showing the user a truncated HTML dump.
+            kind = classify_relay_error_kind(text)
+            if kind == ERROR_KIND_QUOTA:
+                self._mark_sid_quota(sid)
+                return error_response(
+                    502,
+                    classify_relay_error(
+                        "Service invoked too many times for one day: urlfetch."
+                    ),
+                )
+            if kind in (ERROR_KIND_AUTH, ERROR_KIND_DEPLOY):
+                self._blacklist_sid(sid, reason=kind)
+                return error_response(502, classify_relay_error(kind))
+            # Unknown HTML payload — at least give the user a hint that
+            # the upstream isn't speaking our protocol, instead of just
+            # the raw "No JSON: <!doctype html>..." dump.
+            return error_response(
+                502,
+                "Apps Script returned a non-JSON HTML page (likely an "
+                "account-level quota or auth issue). Check that the "
+                "deployment is still active and that the owning Google "
+                "account has not been rate-limited. First 200 bytes of "
+                f"the response: {text[:200]}",
+            )
         return parse_relay_response(body, self._max_response_body_bytes)
+
+    def _mark_sid_quota(self, sid: str) -> None:
+        """Blacklist a SID for quota and pin its execution count at the cap.
+
+        Used by both JSON-envelope (`{"e": "..."}`) and raw-HTML detection
+        paths so both routes converge on the same accounting state.
+        """
+        self._blacklist_sid(sid, reason="quota")
+        self._exec_per_sid[sid] = max(
+            self._exec_per_sid.get(sid, 0),
+            self._daily_quota_limit,
+        )
 
     async def _relay_single(self, payload: dict) -> bytes:
         """Execute a single relay POST → redirect → parse."""

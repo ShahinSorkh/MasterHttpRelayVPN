@@ -72,6 +72,13 @@ _QUOTA_PATTERNS = (
     ": urlfetch.",
     ": urlfetch ",
     "rate limit",
+    # Platform-level quota messages (raw HTML error pages from Google,
+    # not the Apps Script JSON envelope). Phrased narrowly to avoid
+    # false-positives in unrelated errors that happen to use "quota".
+    "quota exhausted",
+    "quota for 'urlfetch'",
+    "quota exceeded",
+    "daily limit",
     # Persian (Iranian users are the primary audience for this tool, so
     # localized quota messages are the common case, not the edge case).
     "بیش از حد",       # "more than allowed"
